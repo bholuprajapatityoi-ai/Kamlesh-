@@ -8,7 +8,7 @@ Create Date: 2026-11-23
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0004_devices_notifications_and_verification"
+revision = "0004_devices_notify"
 down_revision = "0003_phases_7_to_13"
 branch_labels = None
 depends_on = None
