@@ -77,3 +77,4 @@ def downgrade() -> None:
     op.drop_table("device_registrations")
     op.drop_table("email_verification_tokens")
     op.drop_column("users", "email_verified_at")
+    
