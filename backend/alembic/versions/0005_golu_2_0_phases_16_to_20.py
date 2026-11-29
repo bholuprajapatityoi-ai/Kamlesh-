@@ -1,15 +1,15 @@
 """Add GOLU 2.0 Phases 16-20 tables and column extensions safely.
 
-Revision ID: 0005_golu_2_0_phases_16_to_20
-Revises: 0004_devices_notifications_and_verification
+Revision ID: 0005_golu2_phases
+Revises: 0004_devices_notify
 Create Date: 2026-11-24
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0005_golu_2_0_phases_16_to_20"
-down_revision = "0004_devices_notifications_and_verification"
+revision = "0005_golu2_phases"
+down_revision = "0004_devices_notify"
 branch_labels = None
 depends_on = None
 
