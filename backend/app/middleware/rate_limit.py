@@ -36,3 +36,4 @@ class SlidingWindowRateLimiter:
 
 
 rate_limiter = SlidingWindowRateLimiter()
+ai_rate_limiter=rate_limiter
