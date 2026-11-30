@@ -21,7 +21,7 @@ from app.schemas.golu_v2 import (
     TranslationResponse,
 )
 from app.security.sanitizer import ensure_owner, sanitize_text
-from app.services.golu_v2_ai import call_openai_text, perform_legitimate_web_research
+from app.services.golu_v2_ai import call_ai_text, perform_legitimate_web_research
 
 router = APIRouter(tags=["Phase 17 — Advanced Brain & Knowledge (v2)"])
 
@@ -172,7 +172,7 @@ async def translate_text(
     ai_rate_limiter.check(f"v2_translate:{user.id}", limit=40, window_seconds=60)
     source = sanitize_text(payload.text, 4000)
 
-    translated = await call_openai_text(
+    translated = await call_ai_text(
         system_prompt=(
             f"Translate accurately from {payload.source_language} to {payload.target_language}. "
             "Output ONLY the natural translated text, preserving tone and meaning."
@@ -267,8 +267,8 @@ async def run_deep_research(
         uncertain = "Live search connectivity or API key is required for verified citations."
     else:
         source_digest = "\n".join(f"- {c.title} ({c.url}): {c.snippet}" for c in citations)
-        if get_settings().openai_configured:
-            summary = await call_openai_text(
+        if get_settings().online_ai_configured:
+            summary = await call_ai_text(
                 system_prompt=(
                     f"Write a structured research summary in {payload.language} based ONLY on the retrieved sources below. "
                     "Never invent citations or facts not supported by those sources."
@@ -366,4 +366,4 @@ def get_offline_manifest():
             "Reminder set karo meeting",
         ],
         cloud_ai_note="Cloud AI never runs offline. GOLU switches automatically between local execution and FastAPI AI.",
-    )
+)
