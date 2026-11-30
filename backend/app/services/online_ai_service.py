@@ -1,107 +1,116 @@
 from dataclasses import dataclass
 from typing import Dict, List
-import httpx
+
 from fastapi import HTTPException, status
 
 from app.core.config import get_settings
-from app.services.golu_v2_ai import _openai_post_with_retry
+from app.services.golu_v2_ai import (
+call_gemini_chat_with_retry,
+call_openai_chat_with_retry,
+)
 from app.services.response_formatter import response_formatter
-
 
 @dataclass
 class OnlineAiResult:
-    reply: str
-    provider: str
-    model: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
-
+reply: str
+provider: str
+model: str
+prompt_tokens: int = 0
+completion_tokens: int = 0
+total_tokens: int = 0
 
 class OnlineAiService:
-    async def generate_reply_with_usage(
-        self,
-        message: str,
-        history: List[Dict[str, str]],
-        language: str,
-        response_style: str,
-    ) -> OnlineAiResult:
-        settings = get_settings()
-        if not settings.openai_configured:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Online AI is not configured: OPENAI_API_KEY is missing on the server.",
-            )
+async def generate_reply_with_usage(
+self,
+message: str,
+history: List[Dict[str, str]],
+language: str,
+response_style: str,
+) -> OnlineAiResult:
+settings = get_settings()
 
-        system_prompt = response_formatter.build_system_prompt(language, response_style)
-        messages = [
-            {"role": "system", "content": system_prompt},
-            *history,
-            {"role": "user", "content": message},
-        ]
+provider = settings.active_ai_provider  
 
-        headers = {
-            "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": settings.OPENAI_MODEL,
-            "messages": messages,
-            "temperature": 0.7,
-            "max_tokens": 500,
-        }
+    if not settings.online_ai_configured:  
+        raise HTTPException(  
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,  
+            detail=(  
+                "Online AI is not configured. "  
+                "Please configure the selected AI provider on the server."  
+            ),  
+        )  
 
-        resp = await _openai_post_with_retry(
-            url="https://api.openai.com/v1/chat/completions",
-            headers=headers,
-            payload=payload,
-            timeout_seconds=settings.OPENAI_TIMEOUT_SECONDS,
-            service_label="OpenAI API",
-        )
+    system_prompt = response_formatter.build_system_prompt(  
+        language,  
+        response_style,  
+    )  
 
-        if resp.status_code == 429:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="OpenAI upstream rate limit exceeded. Please retry shortly.",
-            )
-        if resp.status_code >= 400:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"OpenAI upstream returned HTTP {resp.status_code}.",
-            )
+    if provider == "gemini":  
+        model = (  
+            settings.GEMINI_MODEL.strip()  
+            or "gemini-2.5-flash"  
+        )  
 
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="OpenAI returned an empty completion.",
-            )
-        content = choices[0].get("message", {}).get("content", "")
-        usage = data.get("usage") or {}
-        return OnlineAiResult(
-            reply=response_formatter.format_reply(content),
-            provider=settings.AI_PROVIDER,
-            model=settings.OPENAI_MODEL,
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
-            total_tokens=int(usage.get("total_tokens") or 0),
-        )
+        content, prompt_tokens, completion_tokens, total_tokens = (  
+            await call_gemini_chat_with_retry(  
+                api_key=settings.GEMINI_API_KEY,  
+                model=model,  
+                system_prompt=system_prompt,  
+                history=history,  
+                message=message,  
+                timeout_seconds=settings.GEMINI_TIMEOUT_SECONDS,  
+                max_tokens=650,  
+                temperature=0.7,  
+            )  
+        )  
 
-    async def generate_reply(
-        self,
-        message: str,
-        history: List[Dict[str, str]],
-        language: str,
-        response_style: str,
-    ) -> str:
-        res = await self.generate_reply_with_usage(
-            message=message,
-            history=history,
-            language=language,
-            response_style=response_style,
-        )
-        return res.reply
+    elif provider == "openai":  
+        model = (  
+            settings.OPENAI_MODEL.strip()  
+            or "gpt-4o-mini"  
+        )  
 
+        content, prompt_tokens, completion_tokens, total_tokens = (  
+            await call_openai_chat_with_retry(  
+                api_key=settings.OPENAI_API_KEY,  
+                model=model,  
+                system_prompt=system_prompt,  
+                history=history,  
+                message=message,  
+                timeout_seconds=settings.OPENAI_TIMEOUT_SECONDS,  
+                max_tokens=500,  
+                temperature=0.7,  
+            )  
+        )  
+
+    else:  
+        raise HTTPException(  
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,  
+            detail="Unsupported online AI provider configured on the server.",  
+        )  
+
+    return OnlineAiResult(  
+        reply=response_formatter.format_reply(content),  
+        provider=provider,  
+        model=model,  
+        prompt_tokens=prompt_tokens,  
+        completion_tokens=completion_tokens,  
+        total_tokens=total_tokens,  
+    )  
+
+async def generate_reply(  
+    self,  
+    message: str,  
+    history: List[Dict[str, str]],  
+    language: str,  
+    response_style: str,  
+) -> str:  
+    result = await self.generate_reply_with_usage(  
+        message=message,  
+        history=history,  
+        language=language,  
+        response_style=response_style,  
+    )  
+    return result.reply
 
 online_ai_service = OnlineAiService()
