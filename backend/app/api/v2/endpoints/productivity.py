@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.database.session import get_db
 from app.middleware.authentication import get_current_user_and_session
-from app.middleware.rate_limit import ai_rate_limiter
+from app.middleware.rate_limit import rate_limiter
 from app.models.daily_life import CalendarEvent, Reminder, TaskItem
 from app.models.golu_v2 import CodingHistory, CreativeAsset, VoiceRecording
 from app.schemas.common import MessageResponse
@@ -25,8 +25,8 @@ from app.schemas.golu_v2 import (
 )
 from app.security.sanitizer import ensure_owner, sanitize_text
 from app.services.golu_v2_ai import (
-    call_openai_image,
-    call_openai_text,
+    call_ai_image,
+    call_ai_text,
     scrub_generated_code_secrets,
 )
 
@@ -41,6 +41,9 @@ async def suggest_daily_plan(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
+    clean_focus = sanitize_text(payload.goal_focus, 300) or "Productive day & study balance"
+    clean_language = sanitize_text(payload.language, 30) or "Hinglish"
+
     pending_tasks = (
         db.query(TaskItem)
         .filter(TaskItem.user_id == user.id, TaskItem.is_completed == False)  # noqa: E712
@@ -57,7 +60,7 @@ async def suggest_daily_plan(
 
     proposals: List[PlannedItemProposal] = [
         PlannedItemProposal(
-            title=f"Deep Focus Block: {sanitize_text(payload.goal_focus, 100)}",
+            title=f"Deep Focus Block: {clean_focus[:100]}",
             item_type="CALENDAR_EVENT",
             priority="HIGH",
             suggested_slot="09:00 - 10:30",
@@ -79,12 +82,12 @@ async def suggest_daily_plan(
         ),
     ]
 
-    summary = f"Proposed a {payload.available_hours}h plan focused on '{payload.goal_focus}'."
-    if get_settings().openai_configured:
-        summary = await call_openai_text(
-            system_prompt=f"Act as GOLU Life Planner AI in {payload.language}. Give a crisp 3-line plan overview.",
+    summary = f"Proposed a {payload.available_hours}h plan focused on '{clean_focus}'."
+    if get_settings().online_ai_configured:
+        summary = await call_ai_text(
+            system_prompt=f"Act as GOLU Life Planner AI in {clean_language}. Give a crisp 3-line plan overview.",
             user_prompt=(
-                f"Focus: {payload.goal_focus}, Hours: {payload.available_hours}, "
+                f"Focus: {clean_focus}, Hours: {payload.available_hours}, "
                 f"Pending Tasks: {[t.title for t in pending_tasks]}, "
                 f"Reminders: {[r.title for r in active_reminders]}"
             ),
@@ -107,14 +110,32 @@ def approve_planned_items(
         clean_title = sanitize_text(item.title, 180)
         if not clean_title:
             continue
-        kind = item.item_type.upper()
+        kind = (item.item_type or "TASK").strip().upper()
+        priority = (item.priority or "MEDIUM").strip().upper()
+        if priority not in ("LOW", "MEDIUM", "HIGH"):
+            priority = "MEDIUM"
         if kind == "REMINDER":
-            db.add(Reminder(user_id=user.id, title=clean_title, notes=sanitize_text(item.reason, 200), remind_at=now + timedelta(hours=idx + 1)))
+            db.add(
+                Reminder(
+                    user_id=user.id,
+                    title=clean_title,
+                    notes=sanitize_text(item.reason, 200),
+                    remind_at=now + timedelta(hours=idx + 1),
+                )
+            )
         elif kind == "CALENDAR_EVENT":
             start = now + timedelta(hours=idx + 1)
-            db.add(CalendarEvent(user_id=user.id, title=clean_title, description=sanitize_text(item.reason, 200), start_at=start, end_at=start + timedelta(hours=1)))
+            db.add(
+                CalendarEvent(
+                    user_id=user.id,
+                    title=clean_title,
+                    description=sanitize_text(item.reason, 200),
+                    start_at=start,
+                    end_at=start + timedelta(hours=1),
+                )
+            )
         else:
-            db.add(TaskItem(user_id=user.id, title=clean_title, priority=item.priority if item.priority in ("LOW", "MEDIUM", "HIGH") else "MEDIUM"))
+            db.add(TaskItem(user_id=user.id, title=clean_title, priority=priority))
         created += 1
     db.commit()
     return MessageResponse(message=f"Saved {created} approved item(s) to your Daily Life Planner.")
@@ -128,12 +149,18 @@ async def assist_coding(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_coding:{user.id}", limit=25, window_seconds=60)
+    rate_limiter.check(f"v2_coding:{user.id}", max_requests=25, window_seconds=60)
     prompt = sanitize_text(payload.prompt, 6000)
+    if not prompt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Coding prompt cannot be empty.",
+        )
+    clean_language = sanitize_text(payload.language, 40) or "kotlin"
 
-    raw_response = await call_openai_text(
+    raw_response = await call_ai_text(
         system_prompt=(
-            f"You are GOLU Senior Coding Assistant for {payload.language} ({payload.task_type}). "
+            f"You are GOLU Senior Coding Assistant for {clean_language} ({payload.task_type}). "
             "Never hardcode API keys, passwords, or secrets in code—use environment variables/BuildConfig. "
             "Provide clean code and a concise step-by-step explanation."
         ),
@@ -144,7 +171,7 @@ async def assist_coding(
 
     rec = CodingHistory(
         user_id=user.id,
-        language=sanitize_text(payload.language, 40),
+        language=clean_language,
         task_type=payload.task_type,
         prompt=prompt[:2000],
         code_output=safe_code,
@@ -203,12 +230,30 @@ async def create_creative_asset(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_creative:{user.id}", limit=10, window_seconds=60)
-    full_prompt = sanitize_text(f"{payload.prompt} (Style: {payload.style})", 1500)
+    rate_limiter.check(f"v2_creative:{user.id}", max_requests=10, window_seconds=60)
+    clean_prompt = sanitize_text(payload.prompt, 1200)
+    if not clean_prompt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Creative prompt cannot be empty.",
+        )
+    clean_style = sanitize_text(payload.style, 80) or "Futuristic Navy & Cyan"
+    full_prompt = sanitize_text(f"{clean_prompt} (Style: {clean_style})", 1500)
+    settings = get_settings()
 
     if payload.asset_type == "IMAGE":
         try:
-            image_url, revised = await call_openai_image(full_prompt)
+            if settings.active_ai_provider != "openai":
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Image generation is not configured for the active Gemini provider; use POSTER_IDEA or DESIGN_CONCEPT.",
+                )
+            if not settings.openai_configured:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Image generation requires OPENAI_API_KEY configured on the backend.",
+                )
+            image_url, revised = await call_ai_image(full_prompt)
             rec = CreativeAsset(
                 user_id=user.id,
                 asset_type=payload.asset_type,
@@ -234,11 +279,18 @@ async def create_creative_asset(
             db.commit()
             raise
     else:
-        notes = await call_openai_text(
-            system_prompt="Provide structured poster layout, color palette, typography, and tagline ideas.",
-            user_prompt=full_prompt,
-            max_tokens=550,
-        )
+        if settings.online_ai_configured:
+            notes = await call_ai_text(
+                system_prompt="Provide structured poster layout, color palette, typography, and tagline ideas.",
+                user_prompt=full_prompt,
+                max_tokens=550,
+            )
+        else:
+            notes = (
+                f"Offline creative concept outline ({payload.asset_type}) — Cloud AI is not configured on server. "
+                f"Prompt: '{clean_prompt[:140]}' | Palette/Style: '{clean_style}'. "
+                "Suggested structure: 1) Bold headline typography, 2) Clean centered hero graphic, 3) High-contrast CTA tagline."
+            )
         rec = CreativeAsset(
             user_id=user.id,
             asset_type=payload.asset_type,
@@ -316,12 +368,19 @@ async def create_recording_transcript(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
+    clean_title = sanitize_text(payload.title, 160)
+    if not clean_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Recording title cannot be empty.",
+        )
+
     transcript = sanitize_text(payload.transcript, 50000)
     summary = ""
     lecture_notes = ""
     if payload.generate_summary and transcript:
-        if get_settings().openai_configured:
-            summary = await call_openai_text(
+        if get_settings().online_ai_configured:
+            summary = await call_ai_text(
                 system_prompt="Summarize this recording transcript concisely and list 3 lecture takeaways.",
                 user_prompt=transcript[:10000],
                 max_tokens=360,
@@ -333,7 +392,7 @@ async def create_recording_transcript(
 
     rec = VoiceRecording(
         user_id=user.id,
-        title=sanitize_text(payload.title, 160),
+        title=clean_title,
         duration_seconds=payload.duration_seconds,
         transcript=transcript,
         summary=summary,
@@ -401,16 +460,26 @@ async def update_recording(
         raise HTTPException(status_code=404, detail="Recording not found.")
     ensure_owner(rec.user_id, user.id, "Recording not found.")
     if payload.title is not None:
-        rec.title = sanitize_text(payload.title, 160)
+        clean_title = sanitize_text(payload.title, 160)
+        if not clean_title:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Recording title cannot be empty.",
+            )
+        rec.title = clean_title
     if payload.transcript is not None:
         rec.transcript = sanitize_text(payload.transcript, 50000)
-    if payload.regenerate_summary and rec.transcript and get_settings().openai_configured:
-        rec.summary = await call_openai_text(
-            system_prompt="Summarize the edited transcript clearly in bullet points.",
-            user_prompt=rec.transcript[:10000],
-            max_tokens=360,
-        )
-        rec.lecture_notes = rec.summary
+    if payload.regenerate_summary and rec.transcript:
+        if get_settings().online_ai_configured:
+            rec.summary = await call_ai_text(
+                system_prompt="Summarize the edited transcript clearly in bullet points.",
+                user_prompt=rec.transcript[:10000],
+                max_tokens=360,
+            )
+            rec.lecture_notes = rec.summary
+        else:
+            rec.summary = rec.transcript[:220] + ("..." if len(rec.transcript) > 220 else "")
+            rec.lecture_notes = f"Local note excerpt ({len(rec.transcript)} chars)."
     db.commit()
     db.refresh(rec)
     return RecordingResponse(
@@ -434,13 +503,9 @@ def delete_recording(
 ):
     user, _ = auth
     rec = db.query(VoiceRecording).filter(VoiceRecording.id == rec_id).first()
-    if not row_exists(rec):
+    if not rec:
         raise HTTPException(status_code=404, detail="Recording not found.")
     ensure_owner(rec.user_id, user.id, "Recording not found.")
     db.delete(rec)
     db.commit()
     return MessageResponse(message="Recording deleted.")
-
-
-def row_exists(row) -> bool:
-    return row is not None
