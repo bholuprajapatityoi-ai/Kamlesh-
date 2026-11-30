@@ -34,7 +34,11 @@ class Settings(BaseSettings):
     RESET_TOKEN_EXPIRE_MINUTES: int = 30
     EMAIL_VERIFICATION_EXPIRE_MINUTES: int = 60
 
-    AI_PROVIDER: str = "openai"
+    AI_PROVIDER: str = "gemini"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: float = 25.0
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
     OPENAI_VISION_MODEL: str = "gpt-4o-mini"
@@ -93,8 +97,47 @@ class Settings(BaseSettings):
         return bool(self.SMTP_HOST.strip() and self.SMTP_FROM_EMAIL.strip())
 
     @property
+    def gemini_configured(self) -> bool:
+        return bool(self.GEMINI_API_KEY.strip())
+
+    @property
     def openai_configured(self) -> bool:
         return bool(self.OPENAI_API_KEY.strip())
+
+    @property
+    def online_ai_configured(self) -> bool:
+        if self.active_ai_provider == "openai":
+            return self.openai_configured
+        return self.gemini_configured
+
+    @property
+    def search_configured(self) -> bool:
+        return bool(self.TAVILY_API_KEY.strip())
+
+    @property
+    def active_ai_provider(self) -> str:
+        preferred = (self.AI_PROVIDER or "gemini").strip().lower()
+        if preferred == "openai":
+            return "openai"
+        if preferred in ("gemini", "google", "google-gemini", "google_gemini"):
+            return "gemini"
+        if self.gemini_configured:
+            return "gemini"
+        if self.openai_configured:
+            return "openai"
+        return "gemini"
+
+    @property
+    def active_ai_model(self) -> str:
+        if self.active_ai_provider == "openai":
+            return self.OPENAI_MODEL.strip() or "gpt-4o-mini"
+        return self.GEMINI_MODEL.strip() or "gemini-2.5-flash"
+
+    @property
+    def active_vision_model(self) -> str:
+        if self.active_ai_provider == "openai":
+            return self.OPENAI_VISION_MODEL.strip() or self.active_ai_model
+        return self.GEMINI_VISION_MODEL.strip() or self.active_ai_model
 
     @property
     def redis_configured(self) -> bool:
@@ -102,8 +145,12 @@ class Settings(BaseSettings):
 
     def missing_production_config(self) -> List[str]:
         missing = []
-        if not self.openai_configured:
-            missing.append("OPENAI_API_KEY")
+        if self.active_ai_provider == "openai":
+            if not self.openai_configured:
+                missing.append("OPENAI_API_KEY")
+        else:
+            if not self.gemini_configured:
+                missing.append("GEMINI_API_KEY")
         if not self.email_delivery_configured:
             missing.append("SMTP_HOST/SMTP_FROM_EMAIL")
         if "dev_only" in self.JWT_SECRET_KEY or "CHANGE_ME" in self.JWT_SECRET_KEY:
