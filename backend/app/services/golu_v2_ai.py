@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import io
-import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from google import genai
@@ -13,10 +12,20 @@ from fastapi import HTTPException, status
 from app.core.config import get_settings
 from app.security.sanitizer import contains_secret_pattern, sanitize_text
 
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_ALLOWED_IMAGE_MIME_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+    "image/heif",
+}
+_MAX_IMAGE_BYTES = 4_000_000
 _KEY_REDACTION_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z\-_]{16,}"),
     re.compile(r"sk-[0-9A-Za-z\-_]{12,}"),
+    re.compile(r"tvly-[0-9A-Za-z\-_]{10,}"),
     re.compile(r"([?&]key=)[^&\s\"']+"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.]+", re.IGNORECASE),
 )
@@ -32,8 +41,53 @@ def _sanitize_upstream_error(raw: str, max_len: int = 180) -> str:
     return text[:max_len]
 
 
+def _parse_image_base64(image_base64: str) -> Tuple[bytes, str, str]:
+    clean_b64 = (image_base64 or "").strip()
+    mime_type = "image/jpeg"
+    if clean_b64.startswith("data:") and "," in clean_b64:
+        header, clean_b64 = clean_b64.split(",", 1)
+        if ":" in header:
+            raw_mime = header.split(":", 1)[1].split(";", 1)[0].strip().lower()
+            if raw_mime == "image/jpg":
+                raw_mime = "image/jpeg"
+            if raw_mime in _ALLOWED_IMAGE_MIME_TYPES:
+                mime_type = raw_mime
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Unsupported image MIME type. Use JPEG, PNG, WEBP, or GIF.",
+                )
+
+    clean_b64 = "".join(clean_b64.split())
+    if not clean_b64:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Valid image_base64 payload is required.",
+        )
+
+    try:
+        image_bytes = base64.b64decode(clean_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid base64 image payload.",
+        ) from exc
+
+    if not image_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image payload is empty.",
+        )
+    if len(image_bytes) > _MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Image exceeds 4 MB safety limit.",
+        )
+    return image_bytes, mime_type, clean_b64
+
+
 def create_gemini_client(api_key: str, timeout_seconds: float) -> genai.Client:
-    timeout_ms = int(max(timeout_seconds, 1.0) * 1000)
+    timeout_ms = int(max(float(timeout_seconds), 1.0) * 1000)
     return genai.Client(
         api_key=api_key.strip(),
         http_options=genai_types.HttpOptions(timeout=timeout_ms),
@@ -49,7 +103,11 @@ def extract_gemini_finish_reason(response: Any) -> str:
 
 
 def extract_gemini_text_and_usage(response: Any) -> Tuple[str, int, int, int]:
-    text = (getattr(response, "text", None) or "").strip()
+    text = ""
+    try:
+        text = (getattr(response, "text", None) or "").strip()
+    except Exception:
+        text = ""
     if not text:
         candidates = getattr(response, "candidates", None) or []
         if candidates:
@@ -163,10 +221,11 @@ async def post_openai_with_retry(
 ) -> httpx.Response:
     last_exc: Optional[Exception] = None
     last_resp: Optional[httpx.Response] = None
+    safe_timeout = max(float(timeout_seconds), 1.0)
 
     for attempt in range(max_retries + 1):
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=safe_timeout) as client:
                 resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code not in _RETRYABLE_STATUS_CODES or attempt == max_retries:
                 return resp
@@ -175,14 +234,14 @@ async def post_openai_with_retry(
             last_exc = exc
             if attempt == max_retries:
                 raise HTTPException(
-                    status_code=504,
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                     detail=f"{service_label} request timed out.",
                 ) from exc
         except httpx.RequestError as exc:
             last_exc = exc
             if attempt == max_retries:
                 raise HTTPException(
-                    status_code=502,
+                    status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"{service_label} connection error: {type(exc).__name__}",
                 ) from exc
 
@@ -191,7 +250,7 @@ async def post_openai_with_retry(
     if last_resp is not None:
         return last_resp
     raise HTTPException(
-        status_code=502,
+        status_code=status.HTTP_502_BAD_GATEWAY,
         detail=f"{service_label} failed: {type(last_exc).__name__ if last_exc else 'unknown'}",
     )
 
@@ -211,21 +270,31 @@ async def call_gemini_chat_with_retry(
     max_tokens: int = 650,
     temperature: float = 0.7,
 ) -> Tuple[str, int, int, int]:
+    clean_message = sanitize_text(message, 12000)
+    if not clean_message:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Message cannot be empty.",
+        )
+
     contents: List[genai_types.Content] = []
     for turn in history:
         role = "model" if turn.get("role") == "assistant" else "user"
-        text = (turn.get("content") or "").strip()
-        if text:
-            contents.append(
-                genai_types.Content(
-                    role=role,
-                    parts=[genai_types.Part.from_text(text=text)],
-                )
+        text = sanitize_text(turn.get("content") or "", 4000)
+        if not text:
+            continue
+        if not contents and role == "model":
+            continue
+        contents.append(
+            genai_types.Content(
+                role=role,
+                parts=[genai_types.Part.from_text(text=text)],
             )
+        )
     contents.append(
         genai_types.Content(
             role="user",
-            parts=[genai_types.Part.from_text(text=message)],
+            parts=[genai_types.Part.from_text(text=clean_message)],
         )
     )
 
@@ -268,10 +337,25 @@ async def call_openai_chat_with_retry(
     max_tokens: int = 500,
     temperature: float = 0.7,
 ) -> Tuple[str, int, int, int]:
+    clean_message = sanitize_text(message, 12000)
+    if not clean_message:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Message cannot be empty.",
+        )
+
+    safe_history = [
+        {
+            "role": "assistant" if turn.get("role") == "assistant" else "user",
+            "content": sanitize_text(turn.get("content") or "", 4000),
+        }
+        for turn in history
+        if sanitize_text(turn.get("content") or "", 4000)
+    ]
     messages = [
         {"role": "system", "content": system_prompt},
-        *history,
-        {"role": "user", "content": message},
+        *safe_history,
+        {"role": "user", "content": clean_message},
     ]
     headers = {
         "Authorization": f"Bearer {api_key.strip()}",
@@ -308,7 +392,14 @@ async def call_openai_chat_with_retry(
             detail=f"OpenAI upstream returned HTTP {resp.status_code}.",
         )
 
-    data = resp.json()
+    try:
+        data = resp.json() or {}
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI returned an invalid JSON response.",
+        ) from exc
+
     choices = data.get("choices") or []
     if not choices:
         raise HTTPException(
@@ -343,11 +434,18 @@ async def call_gemini_text(
             detail="Online AI unavailable: GEMINI_API_KEY is not configured on the backend.",
         )
 
+    clean_user_prompt = sanitize_text(user_prompt, 12000)
+    if not clean_user_prompt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Prompt cannot be empty.",
+        )
+
     model = settings.GEMINI_MODEL.strip() or "gemini-2.5-flash"
     response = await generate_gemini_content_with_retry(
         api_key=settings.GEMINI_API_KEY.strip(),
         model=model,
-        contents=sanitize_text(user_prompt, 12000),
+        contents=clean_user_prompt,
         config=genai_types.GenerateContentConfig(
             system_instruction=system_prompt,
             temperature=temperature,
@@ -360,7 +458,10 @@ async def call_gemini_text(
     if not text:
         finish_reason = extract_gemini_finish_reason(response)
         reason_note = f" (finish_reason={finish_reason})" if finish_reason else ""
-        raise HTTPException(status_code=502, detail=f"Gemini returned an empty response{reason_note}.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Gemini returned an empty response{reason_note}.",
+        )
     return text
 
 
@@ -377,12 +478,19 @@ async def call_openai_provider_text(
             detail="Online AI unavailable: configure OPENAI_API_KEY on the backend.",
         )
 
+    clean_user_prompt = sanitize_text(user_prompt, 12000)
+    if not clean_user_prompt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Prompt cannot be empty.",
+        )
+
     content, _, _, _ = await call_openai_chat_with_retry(
         api_key=settings.OPENAI_API_KEY,
         model=settings.OPENAI_MODEL.strip() or "gpt-4o-mini",
         system_prompt=system_prompt,
         history=[],
-        message=sanitize_text(user_prompt, 12000),
+        message=clean_user_prompt,
         timeout_seconds=settings.OPENAI_TIMEOUT_SECONDS,
         max_tokens=max_tokens,
         temperature=temperature,
@@ -420,32 +528,21 @@ async def call_gemini_vision(image_base64: str, prompt: str, language: str) -> s
             detail="Vision AI unavailable: GEMINI_API_KEY is not configured on the backend.",
         )
 
-    clean_b64 = (image_base64 or "").strip()
-    mime_type = "image/jpeg"
-    if clean_b64.startswith("data:") and "," in clean_b64:
-        header, clean_b64 = clean_b64.split(",", 1)
-        if ";" in header and ":" in header:
-            mime_type = (header.split(":", 1)[1].split(";", 1)[0] or "image/jpeg").lower()
-    clean_b64 = "".join(clean_b64.split())
-    if not clean_b64:
-        raise HTTPException(status_code=400, detail="Valid image_base64 payload is required.")
-
-    try:
-        image_bytes = base64.b64decode(clean_b64, validate=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
+    image_bytes, mime_type, _ = _parse_image_base64(image_base64)
+    clean_prompt = sanitize_text(prompt, 1000) or "Describe what you see and identify any visible text."
+    clean_language = sanitize_text(language, 30) or "Hinglish"
 
     model = settings.GEMINI_VISION_MODEL.strip() or settings.GEMINI_MODEL.strip() or "gemini-2.5-flash"
     response = await generate_gemini_content_with_retry(
         api_key=settings.GEMINI_API_KEY.strip(),
         model=model,
         contents=[
-            genai_types.Part.from_text(text=sanitize_text(prompt, 1000)),
+            genai_types.Part.from_text(text=clean_prompt),
             genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
         ],
         config=genai_types.GenerateContentConfig(
             system_instruction=(
-                f"You are GOLU Vision AI assisting Boss in {language}. "
+                f"You are GOLU Vision AI assisting Boss in {clean_language}. "
                 "Describe objects, visible text, and answer accurately without inventing unseen details."
             ),
             max_output_tokens=600,
@@ -457,7 +554,10 @@ async def call_gemini_vision(image_base64: str, prompt: str, language: str) -> s
     if not text:
         finish_reason = extract_gemini_finish_reason(response)
         reason_note = f" (finish_reason={finish_reason})" if finish_reason else ""
-        raise HTTPException(status_code=502, detail=f"Gemini Vision returned empty content{reason_note}.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Gemini Vision returned empty content{reason_note}.",
+        )
     return text
 
 
@@ -469,12 +569,9 @@ async def call_openai_provider_vision(image_base64: str, prompt: str, language: 
             detail="Vision AI requires OPENAI_API_KEY configured on the backend.",
         )
 
-    clean_b64 = (image_base64 or "").strip()
-    if clean_b64.startswith("data:"):
-        clean_b64 = clean_b64.split(",", 1)[-1]
-    clean_b64 = "".join(clean_b64.split())
-    if not clean_b64:
-        raise HTTPException(status_code=400, detail="Valid image_base64 payload is required.")
+    _, mime_type, clean_b64 = _parse_image_base64(image_base64)
+    clean_prompt = sanitize_text(prompt, 1000) or "Describe what you see and identify any visible text."
+    clean_language = sanitize_text(language, 30) or "Hinglish"
 
     headers = {
         "Authorization": f"Bearer {settings.OPENAI_API_KEY.strip()}",
@@ -486,15 +583,15 @@ async def call_openai_provider_vision(image_base64: str, prompt: str, language: 
             {
                 "role": "system",
                 "content": (
-                    f"You are GOLU Vision AI assisting Boss in {language}. "
+                    f"You are GOLU Vision AI assisting Boss in {clean_language}. "
                     "Describe objects, visible text, and answer accurately without inventing unseen details."
                 ),
             },
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": sanitize_text(prompt, 1000)},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{clean_b64}"}},
+                    {"type": "text", "text": clean_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{clean_b64}"}},
                 ],
             },
         ],
@@ -509,19 +606,42 @@ async def call_openai_provider_vision(image_base64: str, prompt: str, language: 
     )
 
     if resp.status_code == 429:
-        raise HTTPException(status_code=429, detail="OpenAI Vision rate limit exceeded.")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="OpenAI Vision rate limit exceeded.",
+        )
     if resp.status_code in (401, 403):
         raise HTTPException(
-            status_code=502,
+            status_code=status.HTTP_502_BAD_GATEWAY,
             detail="OpenAI Vision authentication failed. Verify OPENAI_API_KEY on the server.",
         )
     if resp.status_code >= 400:
-        raise HTTPException(status_code=502, detail=f"OpenAI Vision returned HTTP {resp.status_code}.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"OpenAI Vision returned HTTP {resp.status_code}.",
+        )
 
-    choices = (resp.json() or {}).get("choices") or []
+    try:
+        data = resp.json() or {}
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Vision returned an invalid JSON response.",
+        ) from exc
+
+    choices = data.get("choices") or []
     if not choices:
-        raise HTTPException(status_code=502, detail="OpenAI Vision returned empty content.")
-    return (choices[0].get("message") or {}).get("content", "").strip()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Vision returned empty content.",
+        )
+    text = (choices[0].get("message") or {}).get("content", "").strip()
+    if not text:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Vision returned empty content.",
+        )
+    return text
 
 
 async def call_ai_vision(image_base64: str, prompt: str, language: str) -> str:
@@ -533,18 +653,268 @@ async def call_ai_vision(image_base64: str, prompt: str, language: str) -> str:
 
 async def call_ai_image(prompt: str) -> Tuple[str, str]:
     settings = get_settings()
+    if settings.active_ai_provider != "openai":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image URL generation is unavailable in Gemini-only mode; use POSTER_IDEA or DESIGN_CONCEPT.",
+        )
     if not settings.openai_configured:
-        if settings.active_ai_provider == "gemini":
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Image URL generation is unavailable in Gemini-only mode; use POSTER_IDEA or DESIGN_CONCEPT.",
-            )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Image generation requires OPENAI_API_KEY configured on the backend.",
         )
 
+    clean_prompt = sanitize_text(prompt, 1200)
+    if not clean_prompt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image prompt cannot be empty.",
+        )
+
     headers = {
         "Authorization": f"Bearer {settings.OPENAI_API_KEY.strip()}",
         "Content-Type": "application/json",
- 
+    }
+    payload = {
+        "model": settings.OPENAI_IMAGE_MODEL.strip() or "dall-e-3",
+        "prompt": clean_prompt,
+        "n": 1,
+        "size": "1024x1024",
+    }
+    resp = await post_openai_with_retry(
+        url="https://api.openai.com/v1/images/generations",
+        headers=headers,
+        payload=payload,
+        timeout_seconds=max(settings.OPENAI_TIMEOUT_SECONDS, 45.0),
+        service_label="Image generation",
+    )
+
+    if resp.status_code == 429:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Image generation rate limit exceeded.",
+        )
+    if resp.status_code in (401, 403):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Images authentication failed. Verify OPENAI_API_KEY on the server.",
+        )
+    if resp.status_code >= 400:
+        detail = f"OpenAI Images API returned HTTP {resp.status_code}."
+        try:
+            err = (resp.json() or {}).get("error", {}).get("message")
+            if err:
+                detail = _sanitize_upstream_error(str(err), max_len=240)
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+
+    try:
+        data = resp.json() or {}
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Images API returned an invalid JSON response.",
+        ) from exc
+
+    items = data.get("data") or []
+    if not items:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Images API returned no image URL.",
+        )
+    first = items[0] or {}
+    image_url = str(first.get("url") or "").strip()
+    if not image_url and first.get("b64_json"):
+        image_url = f"data:image/png;base64,{first['b64_json']}"
+    if not image_url:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OpenAI Images API returned an empty image payload.",
+        )
+    return image_url, str(first.get("revised_prompt") or "")
+
+
+def should_run_online_search(message: str) -> bool:
+    t = (message or "").lower()
+    search_markers = (
+        "search ",
+        "google ",
+        "latest",
+        "news",
+        "weather",
+        "mausam",
+        "score",
+        "price",
+        "stock",
+        "current ",
+        "today's ",
+        "aaj ki ",
+        "who won",
+        "who is the",
+        "khojo",
+        "dhundo",
+        "2025",
+        "2026",
+    )
+    return any(marker in t for marker in search_markers)
+
+
+# Backward-compatible public wrappers for any callers still importing legacy names
+async def call_openai_text(system_prompt: str, user_prompt: str, max_tokens: int = 700) -> str:
+    return await call_ai_text(system_prompt=system_prompt, user_prompt=user_prompt, max_tokens=max_tokens)
+
+
+async def call_openai_vision(image_base64: str, prompt: str, language: str) -> str:
+    return await call_ai_vision(image_base64=image_base64, prompt=prompt, language=language)
+
+
+async def call_openai_image(prompt: str) -> Tuple[str, str]:
+    return await call_ai_image(prompt=prompt)
+
+
+def extract_text_from_file_bytes(file_base64: str, mime_type: str) -> Tuple[str, int]:
+    raw_b64 = (file_base64 or "").strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        data = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 document payload.") from exc
+
+    size_bytes = len(data)
+    if size_bytes > 4_000_000:
+        raise HTTPException(status_code=413, detail="Document exceeds 4 MB safety limit.")
+
+    if "pdf" in (mime_type or "").lower():
+        try:
+            from pypdf import PdfReader  # type: ignore
+
+            reader = PdfReader(io.BytesIO(data))
+            pages = [page.extract_text() or "" for page in reader.pages[:25]]
+            text = "\n".join(p.strip() for p in pages if p.strip())
+            return sanitize_text(text, 40000), size_bytes
+        except ImportError:
+            # Fallback if pypdf is not installed in runtime
+            decoded = data.decode("utf-8", errors="ignore")
+            return sanitize_text(decoded, 40000), size_bytes
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Unable to parse PDF: {type(exc).__name__}") from exc
+
+    decoded = data.decode("utf-8", errors="replace")
+    return sanitize_text(decoded, 40000), size_bytes
+
+
+def scrub_generated_code_secrets(code_text: str) -> Tuple[str, str]:
+    if contains_secret_pattern(code_text):
+        return (
+            code_text,
+            "Warning: Potential secret-like literal detected in snippet. Always inject secrets via environment variables or Secrets panel.",
+        )
+    return (
+        code_text,
+        "Verified: No hardcoded secret patterns detected. Never execute untrusted snippets automatically.",
+    )
+
+
+async def perform_legitimate_web_research(query: str) -> Tuple[str, List[Dict[str, str]], str]:
+    settings = get_settings()
+    clean_query = sanitize_text(query, 250)
+    citations: List[Dict[str, str]] = []
+
+    if settings.TAVILY_API_KEY.strip():
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    "https://api.tavily.com/search",
+                    json={
+                        "api_key": settings.TAVILY_API_KEY.strip(),
+                        "query": clean_query,
+                        "search_depth": "basic",
+                        "max_results": 5,
+                    },
+                )
+            if resp.status_code == 200:
+                results = (resp.json() or {}).get("results") or []
+                for item in results:
+                    if item.get("url"):
+                        citations.append(
+                            {
+                                "title": str(item.get("title") or "Source")[:160],
+                                "url": str(item.get("url")),
+                                "snippet": sanitize_text(str(item.get("content") or ""), 400),
+                            }
+                        )
+                if citations:
+                    return "tavily-search", citations, ""
+        except Exception:
+            pass
+
+    # Legitimate public Wikipedia Search API fallback (real citations, zero fabrication)
+    try:
+        async with httpx.AsyncClient(
+            timeout=12.0,
+            headers={"User-Agent": "GOLU-Assistant/2.0 (Android Research Client)"},
+        ) as client:
+            resp = await client.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": clean_query,
+                    "format": "json",
+                    "srlimit": 4,
+                    "utf8": 1,
+                },
+            )
+        if resp.status_code == 200:
+            items = ((resp.json() or {}).get("query") or {}).get("search") or []
+            for item in items:
+                title = str(item.get("title") or "")
+                if not title:
+                    continue
+                slug = title.replace(" ", "_")
+                raw_snippet = (
+                    str(item.get("snippet") or "")
+                    .replace('<span class="searchmatch">', "")
+                    .replace("</span>", "")
+                )
+                citations.append(
+                    {
+                        "title": title[:160],
+                        "url": f"https://en.wikipedia.org/wiki/{slug}",
+                        "snippet": sanitize_text(raw_snippet, 350),
+                    }
+                )
+            return "wikipedia-api", citations, ""
+        return "wikipedia-api", [], f"Search provider returned HTTP {resp.status_code}."
+    except httpx.RequestError as exc:
+        return "network-unavailable", [], f"Live web search unreachable ({type(exc).__name__})."
+
+
+async def search_nearby_places_osm(destination: str, lat: Optional[float], lon: Optional[float]) -> Tuple[List[Dict[str, Any]], str]:
+    headers = {"User-Agent": "GOLU-Assistant/2.0 (Travel Intelligence)"}
+    places: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=12.0, headers=headers) as client:
+            query_text = destination.strip()
+            params: Dict[str, Any] = {"q": query_text, "format": "json", "limit": 5}
+            if lat is not None and lon is not None:
+                params["viewbox"] = f"{lon - 0.15},{lat + 0.15},{lon + 0.15},{lat - 0.15}"
+            resp = await client.get("https://nominatim.openstreetmap.org/search", params=params)
+        if resp.status_code == 200:
+            rows = resp.json() or []
+            for row in rows[:5]:
+                places.append(
+                    {
+                        "name": str(row.get("name") or row.get("display_name", "Place").split(",")[0])[:120],
+                        "category": str(row.get("type") or row.get("class") or "place")[:50],
+                        "address": str(row.get("display_name") or "")[:200],
+                        "latitude": float(row["lat"]) if row.get("lat") else None,
+                        "longitude": float(row["lon"]) if row.get("lon") else None,
+                    }
+                )
+            return places, "OpenStreetMap Nominatim lookup complete. Live traffic, fare pricing & seat availability are not connected."
+        return [], f"OpenStreetMap returned HTTP {resp.status_code}. Live route traffic unavailable."
+    except httpx.RequestError as exc:
+        return [], f"Location search unreachable ({type(exc).__name__}). Live route data unavailable."
