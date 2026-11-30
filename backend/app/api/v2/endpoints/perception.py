@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -6,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.database.session import get_db
 from app.middleware.authentication import get_current_user_and_session
-from app.middleware.rate_limit import ai_rate_limiter
+from app.middleware.rate_limit import rate_limiter
 from app.models.daily_life import Reminder
 from app.models.golu_v2 import KnowledgeDocument, NotificationInsight
 from app.schemas.common import MessageResponse
@@ -25,8 +26,8 @@ from app.schemas.golu_v2 import (
 )
 from app.security.sanitizer import ensure_owner, sanitize_text
 from app.services.golu_v2_ai import (
-    call_openai_text,
-    call_openai_vision,
+    call_ai_text,
+    call_ai_vision,
     extract_text_from_file_bytes,
 )
 
@@ -47,7 +48,7 @@ async def analyze_screen_content(
     auth=Depends(get_current_user_and_session),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_vision:{user.id}", limit=25, window_seconds=60)
+    rate_limiter.check(f"v2_vision:{user.id}", max_requests=25, window_seconds=60)
     if not payload.consent_granted:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -55,18 +56,31 @@ async def analyze_screen_content(
         )
 
     clean_text = sanitize_text(payload.screen_text, 12000)
+    if not clean_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Screen text cannot be empty.",
+        )
+
+    clean_app_context = sanitize_text(payload.app_context, 120) or "Unknown"
+    clean_question = (
+        sanitize_text(payload.question, 600)
+        or "Explain and summarize the key points clearly."
+    )
+    clean_language = sanitize_text(payload.language, 30) or "Hinglish"
+
     highlights = _extract_highlights(clean_text, 5)
     settings = get_settings()
 
-    if settings.openai_configured:
+    if settings.online_ai_configured:
         prompt = (
-            f"Action: {payload.action}\nApp Context: {payload.app_context or 'Unknown'}\n"
-            f"Question: {payload.question or 'Explain and summarize the key points clearly.'}\n\n"
+            f"Action: {payload.action}\nApp Context: {clean_app_context}\n"
+            f"Question: {clean_question}\n\n"
             f"Visible Screen Text:\n{clean_text}"
         )
-        answer = await call_openai_text(
+        answer = await call_ai_text(
             system_prompt=(
-                f"You are GOLU Smart Screen Assistant for Boss. Respond in {payload.language}. "
+                f"You are GOLU Smart Screen Assistant for Boss. Respond in {clean_language}. "
                 "Explain or summarize only the user-provided visible screen text."
             ),
             user_prompt=prompt,
@@ -76,7 +90,7 @@ async def analyze_screen_content(
             action=payload.action,
             answer=answer,
             extracted_highlights=highlights,
-            provider=settings.AI_PROVIDER,
+            provider=settings.active_ai_provider,
             ai_backed=True,
         )
 
@@ -99,25 +113,37 @@ async def analyze_camera_frame(
     auth=Depends(get_current_user_and_session),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_camera:{user.id}", limit=20, window_seconds=60)
+    rate_limiter.check(f"v2_camera:{user.id}", max_requests=20, window_seconds=60)
     if not payload.consent_granted:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Explicit camera capture consent is required.",
         )
 
+    if not (payload.image_base64 or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Valid image_base64 payload is required.",
+        )
+
+    clean_question = (
+        sanitize_text(payload.question, 500)
+        or "Describe what you see and identify key objects or text."
+    )
+    clean_language = sanitize_text(payload.language, 30) or "Hinglish"
+
     prompt = (
-        f"Mode: {payload.mode}. User question: {payload.question}. "
+        f"Mode: {payload.mode}. User question: {clean_question}. "
         "Provide: 1) Scene/Object description, 2) Any clearly legible text, 3) Practical next help."
     )
-    analysis = await call_openai_vision(payload.image_base64, prompt, payload.language)
+    analysis = await call_ai_vision(payload.image_base64, prompt, clean_language)
     detected_lines = _extract_highlights(analysis, 4)
     return CameraAnalyzeResponse(
         mode=payload.mode,
         description=analysis,
         detected_text=detected_lines[0] if payload.mode == "OCR" and detected_lines else "",
         objects=detected_lines[:3],
-        provider=get_settings().OPENAI_VISION_MODEL,
+        provider=get_settings().active_vision_model,
         ai_backed=True,
     )
 
@@ -148,11 +174,18 @@ async def upload_and_analyze_document(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_docs:{user.id}", limit=20, window_seconds=60)
+    rate_limiter.check(f"v2_docs:{user.id}", max_requests=20, window_seconds=60)
     if not payload.consent_granted:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Document upload blocked: explicit user consent is required.",
+        )
+
+    clean_title = sanitize_text(payload.title, 200)
+    if not clean_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Document title cannot be empty.",
         )
 
     extracted = sanitize_text(payload.text_content, 40000)
@@ -167,9 +200,9 @@ async def upload_and_analyze_document(
         raise HTTPException(status_code=400, detail="No readable text could be extracted from the document.")
 
     key_points = _extract_highlights(extracted, 5)
-    summary = f"Document '{sanitize_text(payload.title, 180)}' ({len(extracted)} chars) indexed."
-    if get_settings().openai_configured:
-        summary = await call_openai_text(
+    summary = f"Document '{clean_title[:180]}' ({len(extracted)} chars) indexed."
+    if get_settings().online_ai_configured:
+        summary = await call_ai_text(
             system_prompt="Summarize the document concisely in 3-4 sentences for Boss without inventing facts.",
             user_prompt=extracted[:9000],
             max_tokens=320,
@@ -177,7 +210,7 @@ async def upload_and_analyze_document(
 
     doc = KnowledgeDocument(
         user_id=user.id,
-        title=sanitize_text(payload.title, 200),
+        title=clean_title,
         mime_type=sanitize_text(payload.mime_type, 80) or "text/plain",
         file_size_bytes=size_bytes,
         extracted_text=extracted,
@@ -226,19 +259,27 @@ async def ask_document(
         raise HTTPException(status_code=404, detail="Document not found.")
     ensure_owner(doc.user_id, user.id, "Document not found.")
 
-    keywords = [w.lower() for w in payload.question.split() if len(w) > 3]
+    clean_question = sanitize_text(payload.question, 600)
+    if not clean_question:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Question cannot be empty.",
+        )
+    clean_language = sanitize_text(payload.language, 30) or "Hinglish"
+
+    keywords = [w.lower() for w in clean_question.split() if len(w) > 3]
     lines = [ln.strip() for ln in doc.extracted_text.splitlines() if ln.strip()]
     matched = [ln[:240] for ln in lines if any(k in ln.lower() for k in keywords)][:4]
     if not matched:
         matched = lines[:3]
 
-    if get_settings().openai_configured:
-        answer = await call_openai_text(
+    if get_settings().online_ai_configured:
+        answer = await call_ai_text(
             system_prompt=(
-                f"Answer the question strictly from the provided document in {payload.language}. "
+                f"Answer the question strictly from the provided document in {clean_language}. "
                 "If the document does not mention the answer, say so honestly."
             ),
-            user_prompt=f"Question: {payload.question}\n\nDocument ({doc.title}):\n{doc.extracted_text[:10000]}",
+            user_prompt=f"Question: {clean_question}\n\nDocument ({doc.title}):\n{doc.extracted_text[:10000]}",
             max_tokens=450,
         )
         return DocumentQueryResponse(document_id=doc.id, answer=answer, matched_excerpts=matched, ai_backed=True)
@@ -296,20 +337,31 @@ def ingest_notification_insight(
             detail="Explicit notification permission & user consent are required.",
         )
 
+    source_app = sanitize_text(payload.source_app, 120) or "Android"
     title = sanitize_text(payload.title, 200)
+    if not title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Notification title cannot be empty.",
+        )
     body = sanitize_text(payload.body_preview, 2000)
     category, score, important = _classify_notification(title, body)
-    summary = f"[{category}] {payload.source_app}: {title}"
+    summary = f"[{category}] {source_app}: {title}"
     reminder_id = None
     if payload.create_reminder_if_important and important:
-        rem = Reminder(user_id=user.id, title=f"Follow up: {title[:160]}", notes=body[:400])
+        rem = Reminder(
+            user_id=user.id,
+            title=f"Follow up: {title[:160]}",
+            notes=body[:400],
+            remind_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+        )
         db.add(rem)
         db.flush()
         reminder_id = rem.id
 
     rec = NotificationInsight(
         user_id=user.id,
-        source_app=sanitize_text(payload.source_app, 120) or "Android",
+        source_app=source_app,
         title=title,
         body_preview=body[:400],
         category=category,
