@@ -14,5 +14,5 @@ def get_config():
         supported_languages=["Hinglish", "Hindi", "English"],
         wake_phrase="Hey Golu",
         email_delivery_configured=settings.email_delivery_configured,
-        online_ai_available=settings.openai_configured,
+        online_ai_available=settings.online_ai_configured,
     )

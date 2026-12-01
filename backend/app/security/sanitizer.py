@@ -4,6 +4,7 @@ from fastapi import HTTPException, status
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9]{16,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"\b\d{6}\s*(?:is your otp|otp)\b", re.IGNORECASE),
     re.compile(r"\b(?:password|pin|cvv|secret_key)\s*[:=]", re.IGNORECASE),

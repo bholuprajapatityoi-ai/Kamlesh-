@@ -99,10 +99,15 @@ class SystemRepository(
                         runCatching { dbHealthAdapter.fromJson(raw) }.getOrNull()
                     }
             val status = runCatching { api.getStatus() }.getOrNull()
+            val aiStatus = runCatching { api.getAiStatus() }.getOrNull()
 
             val dbOk = dbHealth?.databaseOk ?: health.databaseOk
             val dbErr = dbHealth?.databaseError ?: health.databaseError
-            val aiOk = status?.openaiConfigured ?: false
+            val aiOk =
+                aiStatus?.onlineAiConfigured
+                    ?: status?.aiConfigured
+                    ?: status?.openaiConfigured
+                    ?: false
             val emailOk = status?.emailDeliveryConfigured ?: false
 
             val phase =
@@ -119,10 +124,16 @@ class SystemRepository(
                 if (health.missingConfig.isNotEmpty()) {
                     " Missing config: ${health.missingConfig.joinToString(", ")}."
                 } else ""
+            val aiNote =
+                when {
+                    aiOk -> " Online AI (${aiStatus?.provider ?: status?.aiProvider ?: "gemini"}) ready."
+                    aiStatus != null || status != null -> " Online AI key not active on backend yet; offline mode ready."
+                    else -> ""
+                }
             val rootCause =
                 when {
                     !dbOk -> "Database unavailable: ${dbErr ?: "PostgreSQL unreachable"}"
-                    else -> "Automatic HTTPS connection active.$missingNote"
+                    else -> "Automatic HTTPS connection active.$aiNote$missingNote"
                 }
 
             val connectedTimestamp =

@@ -7,6 +7,8 @@ from sqlalchemy.orm import sessionmaker
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_golu.db")
 os.environ.setdefault("SECRET_KEY", "test_only_app_secret_key_for_pytest_validation_1234567890")
 os.environ.setdefault("JWT_SECRET_KEY", "test_only_jwt_secret_key_for_pytest_validation_1234567890")
+os.environ.setdefault("AI_PROVIDER", "gemini")
+os.environ.setdefault("GEMINI_API_KEY", "")
 os.environ.setdefault("OPENAI_API_KEY", "")
 os.environ.setdefault("ENVIRONMENT", "development")
 

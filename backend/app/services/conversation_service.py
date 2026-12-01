@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.repositories.conversation_repository import ConversationRepository
@@ -15,15 +15,27 @@ class ConversationService:
         message: str,
         language: str,
         response_style: str,
+        clean_user_message: Optional[str] = None,
+        client_history: Optional[List[Dict[str, str]]] = None,
     ) -> OnlineAiResult:
         history = context_manager.get_history(context_key)
+        if not history and client_history:
+            history = [
+                {
+                    "role": turn["role"],
+                    "content": turn["content"],
+                }
+                for turn in client_history[-12:]
+                if turn.get("role") in ("user", "assistant") and (turn.get("content") or "").strip()
+            ]
         result = await online_ai_service.generate_reply_with_usage(
             message=message,
             history=history,
             language=language,
             response_style=response_style,
         )
-        context_manager.append_turn(context_key, message, result.reply)
+        stored_user_msg = clean_user_message if clean_user_message is not None else message
+        context_manager.append_turn(context_key, stored_user_msg, result.reply)
         return result
 
     async def handle_online_turn(

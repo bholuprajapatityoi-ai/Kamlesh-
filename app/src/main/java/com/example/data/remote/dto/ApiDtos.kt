@@ -33,6 +33,11 @@ data class SystemStatusResponseDto(
     @Json(name = "database_status") val databaseStatus: String,
     @Json(name = "redis_status") val redisStatus: String = "unconfigured",
     @Json(name = "openai_configured") val openaiConfigured: Boolean,
+    @Json(name = "ai_configured") val aiConfigured: Boolean? = null,
+    @Json(name = "gemini_configured") val geminiConfigured: Boolean? = null,
+    @Json(name = "ai_provider") val aiProvider: String? = null,
+    @Json(name = "ai_model") val aiModel: String? = null,
+    @Json(name = "search_configured") val searchConfigured: Boolean? = null,
     @Json(name = "email_delivery_configured") val emailDeliveryConfigured: Boolean,
     @Json(name = "missing_config") val missingConfig: List<String> = emptyList(),
 )
@@ -109,11 +114,18 @@ data class MessageResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class ConversationTurnDto(
+    @Json(name = "role") val role: String,
+    @Json(name = "content") val content: String,
+)
+
+@JsonClass(generateAdapter = true)
 data class AiChatRequestDto(
     @Json(name = "message") val message: String,
     @Json(name = "language") val language: String = "Hinglish",
     @Json(name = "response_style") val responseStyle: String = "Playful Boss Mode",
     @Json(name = "session_id") val sessionId: String? = null,
+    @Json(name = "history") val history: List<ConversationTurnDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -145,14 +157,35 @@ data class AiIntentResponseDto(
 @JsonClass(generateAdapter = true)
 data class AiStatusResponseDto(
     @Json(name = "online_ai_configured") val onlineAiConfigured: Boolean,
-    @Json(name = "provider") val provider: String = "openai",
+    @Json(name = "provider") val provider: String = "gemini",
     @Json(name = "model") val model: String,
     @Json(name = "offline_engine_ready") val offlineEngineReady: Boolean,
+    @Json(name = "search_configured") val searchConfigured: Boolean = false,
+    @Json(name = "gemini_configured") val geminiConfigured: Boolean? = null,
 )
 
 @JsonClass(generateAdapter = true)
 data class ClearContextRequestDto(
     @Json(name = "session_id") val sessionId: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class ConversationMessageDto(
+    @Json(name = "id") val id: String,
+    @Json(name = "role") val role: String,
+    @Json(name = "content") val content: String,
+    @Json(name = "intent") val intent: String = "GENERAL",
+    @Json(name = "route") val route: String = "ONLINE_AI_BACKEND",
+    @Json(name = "created_at") val createdAt: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class ConversationSessionDto(
+    @Json(name = "id") val id: String,
+    @Json(name = "title") val title: String,
+    @Json(name = "created_at") val createdAt: String = "",
+    @Json(name = "updated_at") val updatedAt: String = "",
+    @Json(name = "messages") val messages: List<ConversationMessageDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)

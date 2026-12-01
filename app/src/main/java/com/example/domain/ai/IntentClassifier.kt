@@ -13,6 +13,52 @@ object IntentClassifier {
             return IntentType.MEMORY_SAVE
         }
 
+        // Local Offline Notes (save & read locally)
+        if (containsAny(
+                t,
+                "save note",
+                "add note",
+                "create note",
+                "make a note",
+                "take a note",
+                "note save",
+                "note likho",
+                "note banao",
+                "note karo",
+                "local note",
+            )
+        ) {
+            return IntentType.LOCAL_NOTE_SAVE
+        }
+        if (containsAny(
+                t,
+                "show my notes",
+                "show notes",
+                "read notes",
+                "my notes",
+                "list notes",
+                "open notes",
+                "mere notes",
+                "note dikhao",
+                "notes dikhao",
+                "note padho",
+                "saved notes",
+            )
+        ) {
+            return IntentType.LOCAL_NOTE_READ
+        }
+        if (containsAny(
+                t,
+                "offline history",
+                "command history",
+                "offline command history",
+                "pichle commands",
+                "recent offline commands",
+            )
+        ) {
+            return IntentType.OFFLINE_HISTORY_QUERY
+        }
+
         // Phase 10 Daily life queries
         if (containsAny(t, "timetable", "daily schedule", "task list", "next reminder", "morning summary", "evening summary")) {
             return IntentType.DAILY_LIFE_QUERY
@@ -32,13 +78,16 @@ object IntentClassifier {
         if (containsAny(t, "volume", "mute", "unmute", "pause music", "play music", "next song", "previous song", "wifi", "wi-fi", "bluetooth", "display setting", "sound setting", "phone info")) {
             return IntentType.PHONE_CONTROL
         }
+        if (containsAny(t, "timer", "countdown", "minute ka timer", "second ka timer")) {
+            return IntentType.SET_TIMER
+        }
         if (containsAny(t, "alarm", "subah ", "uthana", "wake me")) {
             return IntentType.SET_ALARM
         }
         if (containsAny(t, "reminder", "remind me", "yaad dilana", "calendar", "event", "meeting")) {
             return IntentType.SET_REMINDER
         }
-        if (containsAny(t, "kholo", "open ", "launch ", "start ") &&
+        if (containsAny(t, "kholo", "khol do", "open ", "launch ", "start ", "chalu karo") &&
             !containsAny(t, "explain", "samjhao", "kya hai", "what is")
         ) {
             return IntentType.OPEN_APP

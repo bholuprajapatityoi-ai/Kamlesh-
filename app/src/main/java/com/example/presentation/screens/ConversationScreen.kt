@@ -122,6 +122,7 @@ fun ConversationScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 IconButton(
                     onClick = onRetryLast,
+                    enabled = !isThinking,
                     modifier = Modifier.minimumInteractiveComponentSize().testTag("chat_retry_button"),
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Retry last message")
@@ -242,17 +243,18 @@ fun ConversationScreen(
 
                 IconButton(
                     onClick = {
-                        if (inputText.isNotBlank()) {
+                        if (!isThinking && inputText.isNotBlank()) {
                             onSendPrompt(inputText)
                             inputText = ""
                         }
                     },
+                    enabled = !isThinking && inputText.isNotBlank(),
                     modifier = Modifier.minimumInteractiveComponentSize().testTag("chat_send_button"),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send",
-                        tint = GoluNeonCyan,
+                        tint = if (!isThinking && inputText.isNotBlank()) GoluNeonCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }

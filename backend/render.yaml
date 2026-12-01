@@ -23,7 +23,15 @@ services:
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: AI_PROVIDER
-        value: openai
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_VISION_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_TIMEOUT_SECONDS
+        value: "25.0"
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_MODEL

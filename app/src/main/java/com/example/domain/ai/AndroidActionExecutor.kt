@@ -12,8 +12,10 @@ import android.provider.CalendarContract
 import android.provider.Settings
 import android.view.KeyEvent
 import com.example.domain.daily.ReminderScheduler
+import com.example.domain.model.ContactLookupResult
 import com.example.domain.model.DeviceInfoSnapshot
 import com.example.domain.model.InstalledAppInfo
+import com.example.domain.phone.ContactLookupHelper
 import java.util.TimeZone
 
 data class AndroidActionResult(
@@ -64,13 +66,26 @@ class AndroidActionExecutor(private val context: Context) {
                 requiresUnlock = true,
             )
         }
-        val digits = phoneOrQuery?.filter { it.isDigit() || it == '+' }.orEmpty()
+        var digits = phoneOrQuery?.filter { it.isDigit() || it == '+' }.orEmpty()
+        if (digits.isBlank() && !phoneOrQuery.isNullOrBlank()) {
+            val lookupHelper = ContactLookupHelper(context)
+            if (lookupHelper.hasContactsPermission()) {
+                when (val found = lookupHelper.lookupByQuery(phoneOrQuery)) {
+                    is ContactLookupResult.Single -> digits = found.match.phoneNumber
+                    is ContactLookupResult.Multiple -> digits = found.matches.firstOrNull()?.phoneNumber.orEmpty()
+                    else -> Unit
+                }
+            }
+        }
         val intent =
             Intent(Intent.ACTION_DIAL).apply {
                 data = if (digits.isNotBlank()) Uri.parse("tel:$digits") else Uri.parse("tel:")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-        return launchIntent(intent, "Opening Phone Dialer, Boss!")
+        val label =
+            if (digits.isNotBlank()) "Opening Phone Dialer for $digits, Boss!"
+            else "Opening Phone Dialer, Boss!"
+        return launchIntent(intent, label)
     }
 
     fun openWhatsApp(): AndroidActionResult {
@@ -258,7 +273,12 @@ class AndroidActionExecutor(private val context: Context) {
                 .lowercase()
                 .replace("open ", "")
                 .replace("launch ", "")
+                .replace("start ", "")
+                .replace("khol do", "")
                 .replace("kholo", "")
+                .replace("chalu karo", "")
+                .replace("chalao", "")
+                .replace("please", "")
                 .replace("karo", "")
                 .replace("app", "")
                 .trim()
@@ -306,6 +326,33 @@ class AndroidActionExecutor(private val context: Context) {
                 }
             }
         return launchIntent(intent, "Alarm Clock open kar raha hoon, Boss!")
+    }
+
+    fun openTimer(seconds: Int? = null, message: String = "GOLU Timer"): AndroidActionResult {
+        val intent =
+            Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                if (seconds != null && seconds > 0) {
+                    putExtra(AlarmClock.EXTRA_LENGTH, seconds.coerceIn(1, 86_400))
+                }
+                putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        val label =
+            if (seconds != null && seconds > 0) {
+                val mins = seconds / 60
+                val remSec = seconds % 60
+                val durationLabel =
+                    when {
+                        mins > 0 && remSec > 0 -> "${mins}m ${remSec}s"
+                        mins > 0 -> "${mins} minute"
+                        else -> "${remSec} second"
+                    }
+                "Timer ($durationLabel) Clock app mein open kar raha hoon, Boss!"
+            } else {
+                "Timer Clock app mein open kar raha hoon, Boss!"
+            }
+        return launchIntent(intent, label)
     }
 
     fun openCalendarReminder(title: String = "GOLU Reminder"): AndroidActionResult {

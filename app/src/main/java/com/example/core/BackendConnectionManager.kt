@@ -47,8 +47,11 @@ class BackendConnectionManager(
     private val networkCallback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val current = _diagnostics.value.connectionPhase
-                if (current == ConnectionPhase.OFFLINE || current == ConnectionPhase.ERROR) {
+                val diag = _diagnostics.value
+                if (diag.connectionPhase == ConnectionPhase.OFFLINE ||
+                    diag.connectionPhase == ConnectionPhase.ERROR ||
+                    !diag.isDeviceOnline
+                ) {
                     retryNow()
                 }
             }
@@ -100,7 +103,7 @@ class BackendConnectionManager(
                 statusSummary = "Connecting...",
             )
         val result =
-            withTimeoutOrNull(12_000L) {
+            withTimeoutOrNull(55_000L) {
                 systemRepository.checkDiagnostics(previousLastConnectedAt = prev.lastConnectedAt)
             }
                 ?: prev.copy(
@@ -108,7 +111,7 @@ class BackendConnectionManager(
                     isBackendReachable = false,
                     isDatabaseConnected = false,
                     statusSummary = "Error (Timeout)",
-                    rootCauseDetail = "Connection check timed out after 12 seconds.",
+                    rootCauseDetail = "Connection check timed out after 55 seconds.",
                 )
         _diagnostics.value = result
         return result
@@ -132,7 +135,7 @@ class BackendConnectionManager(
                         )
 
                     val checked =
-                        withTimeoutOrNull(12_000L) {
+                        withTimeoutOrNull(55_000L) {
                             systemRepository.checkDiagnostics(previousLastConnectedAt = prev.lastConnectedAt)
                         }
                             ?: prev.copy(

@@ -24,11 +24,23 @@ def test_health_status_config_endpoints(client):
     h = health.json()
     assert h["backend_ok"] is True
     assert h["database_ok"] is True
-    assert "OPENAI_API_KEY" in h["missing_config"]
+    assert "GEMINI_API_KEY" in h["missing_config"]
+    assert "OPENAI_API_KEY" not in h["missing_config"]
 
     st = client.get("/api/v1/status")
     assert st.status_code == 200
-    assert st.json()["database_status"] == "connected"
+    st_json = st.json()
+    assert st_json["database_status"] == "connected"
+    assert st_json["ai_provider"] == "gemini"
+    assert st_json["ai_model"] == "gemini-2.5-flash"
+    assert "OPENAI_API_KEY" not in st_json["missing_config"]
+
+    ai_st = client.get("/api/v1/ai/status")
+    assert ai_st.status_code == 200
+    ai_json = ai_st.json()
+    assert ai_json["provider"] == "gemini"
+    assert ai_json["model"] == "gemini-2.5-flash"
+    assert ai_json["offline_engine_ready"] is True
 
     cfg = client.get("/api/v1/config")
     assert cfg.status_code == 200

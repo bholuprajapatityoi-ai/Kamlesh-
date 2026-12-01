@@ -29,7 +29,7 @@ Copy `.env.example` to `.env` and configure all required secrets (never commit `
 - `REDIS_URL` — Redis URL (`redis://localhost:6379/0`; optional fail-safe fallback if unset)
 - `SECRET_KEY` — 64-char random app secret
 - `JWT_SECRET_KEY` — 64-char random JWT signing secret
-- `AI_PROVIDER` / `OPENAI_API_KEY` / `OPENAI_MODEL` — Server-side AI credentials (never shipped in Android APK)
+- `AI_PROVIDER` / `GEMINI_API_KEY` / `GEMINI_MODEL` / `TAVILY_API_KEY` (and optional `OPENAI_API_KEY`) — Server-side AI & search credentials (never shipped in Android APK)
 - `CORS_ALLOWED_ORIGINS` — Comma-separated allowed origins
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL` — Required for password reset & email verification emails (if blank, email endpoints report `delivery_configured: false` and never fake delivery)
 

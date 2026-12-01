@@ -47,11 +47,15 @@ enum class IntentType {
     BATTERY_QUERY,
     OPEN_APP,
     SET_ALARM,
+    SET_TIMER,
     SET_REMINDER,
     CALL_CONTACT,
     WHATSAPP_ACTION,
     OPEN_SETTINGS,
     MEMORY_SAVE,
+    LOCAL_NOTE_SAVE,
+    LOCAL_NOTE_READ,
+    OFFLINE_HISTORY_QUERY,
     PHONE_CONTROL,
     DAILY_LIFE_QUERY,
     EXPLANATION,
@@ -145,4 +149,10 @@ data class ActivityLogItem(
 data class InstalledAppInfo(
     val appName: String,
     val packageName: String,
+)
+
+data class LocalNote(
+    val id: String,
+    val content: String,
+    val createdAt: Long = System.currentTimeMillis(),
 )

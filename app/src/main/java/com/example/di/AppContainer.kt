@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.core.BackendConfig
 import com.example.core.BackendConnectionManager
 import com.example.core.KeystoreCrypto
+import com.example.data.local.LocalAssistantStore
 import com.example.data.local.SecurityPinVault
 import com.example.data.local.SettingsRepository
 import com.example.data.local.TokenVault
@@ -66,12 +67,13 @@ class AppContainer(context: Context) {
         }
 
     private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    val localAssistantStore = LocalAssistantStore(appContext, moshi)
 
     // Separate lightweight Retrofit client for synchronous token refresh inside Authenticator
     private val refreshClient: OkHttpClient =
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .addInterceptor(centralBaseUrlInterceptor)
             .addInterceptor(loggingInterceptor)
             .build()
@@ -147,9 +149,9 @@ class AppContainer(context: Context) {
 
     private val okHttpClient: OkHttpClient =
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .addInterceptor(centralBaseUrlInterceptor)
             .addInterceptor(authHeaderInterceptor)
             .addInterceptor(loggingInterceptor)
@@ -176,7 +178,7 @@ class AppContainer(context: Context) {
     val wakeWordEngine = WakeWordEngine(appContext)
     val actionExecutor = AndroidActionExecutor(appContext)
     val contactLookupHelper = ContactLookupHelper(appContext)
-    val offlineCommandEngine = OfflineCommandEngine(appContext, actionExecutor)
+    val offlineCommandEngine = OfflineCommandEngine(appContext, actionExecutor, localAssistantStore)
     val hybridAiRouter = HybridAiRouter(apiService, offlineCommandEngine)
     val automationEvaluator = AutomationEvaluator(appContext, actionExecutor, voiceEngine)
     val audioRecorderHelper = AudioRecorderHelper(appContext)

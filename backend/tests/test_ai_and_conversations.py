@@ -35,13 +35,15 @@ def test_ai_intent_chat_isolation_and_failure_handling(client):
     assert chat_res.status_code == 200
     assert "Boss" in chat_res.json()["reply"]
 
-    # Online AI returns 503 honestly when OPENAI_API_KEY is unconfigured
+    # Online AI returns 503 honestly when GEMINI_API_KEY is unconfigured (never asks for OPENAI_API_KEY)
     fail_res = client.post(
         "/api/v1/ai/chat",
         json={"message": "Photosynthesis samjhao", "language": "Hinglish"},
         headers=boss1,
     )
     assert fail_res.status_code == 503
+    assert "GEMINI_API_KEY" in fail_res.json()["detail"]
+    assert "OPENAI_API_KEY" not in fail_res.json()["detail"]
 
     # User isolation: boss2 cannot read or delete boss1's conversation session
     boss1_sessions = client.get("/api/v1/ai/conversations", headers=boss1).json()

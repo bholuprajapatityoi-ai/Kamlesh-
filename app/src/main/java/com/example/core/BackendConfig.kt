@@ -34,11 +34,13 @@ data class BackendEndpointInfo(
 object BackendConfig {
 
     const val UNCONFIGURED_SENTINEL_URL = "https://unconfigured.invalid/"
+    const val PRODUCTION_BACKEND_URL = "https://kamlesh-golu-api.onrender.com/"
 
     private val disallowedHosts = setOf("localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0")
 
     private val cachedEndpoint: BackendEndpointInfo by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        evaluate(BuildConfig.GOLU_BACKEND_URL)
+        val buildConfigured = evaluate(BuildConfig.GOLU_BACKEND_URL)
+        if (buildConfigured.isReady()) buildConfigured else evaluate(PRODUCTION_BACKEND_URL)
     }
 
     private val cachedHttpUrl: HttpUrl? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {

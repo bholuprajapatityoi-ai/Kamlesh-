@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.database.session import get_db
 from app.middleware.authentication import get_current_user_and_session
-from app.middleware.rate_limit import ai_rate_limiter
+from app.middleware.rate_limit import rate_limiter
 from app.models.golu_v2 import ResearchReport, TranslationHistory
 from app.models.memory import MemoryAuditEvent, MemoryRecord
 from app.schemas.common import MessageResponse
@@ -81,11 +81,19 @@ def create_knowledge_note(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
+    clean_title = sanitize_text(payload.title, 160)
+    clean_content = sanitize_text(payload.content, 6000)
+    if not clean_title or not clean_content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Note title and content cannot be empty.",
+        )
+
     rec = MemoryRecord(
         user_id=user.id,
-        title=sanitize_text(payload.title, 160),
+        title=clean_title,
         category=sanitize_text(payload.category, 60) or "Custom Notes",
-        content=sanitize_text(payload.content, 6000),
+        content=clean_content,
         tags_csv=_tags_to_csv(payload.tags),
         family_shared=payload.family_shared,
     )
@@ -117,9 +125,18 @@ def update_knowledge_note(
     if not rec:
         raise HTTPException(status_code=404, detail="Knowledge note not found.")
     ensure_owner(rec.user_id, user.id, "Knowledge note not found.")
-    rec.title = sanitize_text(payload.title, 160)
+
+    clean_title = sanitize_text(payload.title, 160)
+    clean_content = sanitize_text(payload.content, 6000)
+    if not clean_title or not clean_content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Note title and content cannot be empty.",
+        )
+
+    rec.title = clean_title
     rec.category = sanitize_text(payload.category, 60) or rec.category
-    rec.content = sanitize_text(payload.content, 6000)
+    rec.content = clean_content
     rec.tags_csv = _tags_to_csv(payload.tags)
     rec.family_shared = payload.family_shared
     db.add(
@@ -169,12 +186,19 @@ async def translate_text(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_translate:{user.id}", limit=40, window_seconds=60)
+    rate_limiter.check(f"v2_translate:{user.id}", max_requests=40, window_seconds=60)
     source = sanitize_text(payload.text, 4000)
+    if not source:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Text to translate cannot be empty.",
+        )
+    source_lang = sanitize_text(payload.source_language, 40) or "auto"
+    target_lang = sanitize_text(payload.target_language, 40) or "Hindi"
 
     translated = await call_ai_text(
         system_prompt=(
-            f"Translate accurately from {payload.source_language} to {payload.target_language}. "
+            f"Translate accurately from {source_lang} to {target_lang}. "
             "Output ONLY the natural translated text, preserving tone and meaning."
         ),
         user_prompt=source,
@@ -183,8 +207,8 @@ async def translate_text(
 
     row = TranslationHistory(
         user_id=user.id,
-        source_language=sanitize_text(payload.source_language, 40),
-        target_language=sanitize_text(payload.target_language, 40),
+        source_language=source_lang,
+        target_language=target_lang,
         source_text=source,
         translated_text=translated,
         mode=payload.mode,
@@ -256,8 +280,15 @@ async def run_deep_research(
     db: Session = Depends(get_db),
 ):
     user, _ = auth
-    ai_rate_limiter.check(f"v2_research:{user.id}", limit=15, window_seconds=60)
+    rate_limiter.check(f"v2_research:{user.id}", max_requests=15, window_seconds=60)
     query = sanitize_text(payload.query, 300)
+    if len(query) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Research query must be at least 2 characters.",
+        )
+    language = sanitize_text(payload.language, 30) or "English"
+
     provider, raw_citations, err = await perform_legitimate_web_research(query)
     citations = [CitationItem(**c) for c in raw_citations]
 
@@ -270,7 +301,7 @@ async def run_deep_research(
         if get_settings().online_ai_configured:
             summary = await call_ai_text(
                 system_prompt=(
-                    f"Write a structured research summary in {payload.language} based ONLY on the retrieved sources below. "
+                    f"Write a structured research summary in {language} based ONLY on the retrieved sources below. "
                     "Never invent citations or facts not supported by those sources."
                 ),
                 user_prompt=f"Topic: {query}\n\nSources:\n{source_digest}",
@@ -321,7 +352,8 @@ def list_research_history(
     out: List[ResearchReportResponse] = []
     for r in rows:
         try:
-            cits = [CitationItem(**item) for item in json.loads(r.citations_json or "[]")]
+            loaded = json.loads(r.citations_json or "[]")
+            cits = [CitationItem(**item) for item in loaded] if isinstance(loaded, list) else []
         except Exception:
             cits = []
         out.append(

@@ -10,6 +10,7 @@ import com.example.core.BackendConnectionManager
 import com.example.core.BatteryTelemetry
 import com.example.core.DeviceTelemetry
 import com.example.core.NetworkResult
+import com.example.data.local.LocalAssistantStore
 import com.example.data.local.SettingsRepository
 import com.example.data.remote.GoluApiService
 import com.example.data.remote.dto.AssistantSettingsUpdateDto
@@ -59,6 +60,7 @@ class GoluViewModel(
     private val wakeWordEngine: WakeWordEngine,
     private val actionExecutor: AndroidActionExecutor,
     private val hybridAiRouter: HybridAiRouter,
+    private val localAssistantStore: LocalAssistantStore? = null,
 ) : ViewModel() {
 
     val settings: StateFlow<GoluSettings> =
@@ -141,11 +143,50 @@ class GoluViewModel(
             }
         }
 
-        // Auto-restore session whenever backend transitions to CONNECTED
+        // Restore persisted local notes, chat history, and offline command history
+        viewModelScope.launch {
+            localAssistantStore?.let { store ->
+                store.loadNotes()
+                val savedMessages = store.loadChatHistory()
+                if (savedMessages.isNotEmpty() &&
+                    _messages.value.size == 1 &&
+                    _messages.value.firstOrNull()?.id == "welcome"
+                ) {
+                    _messages.value = savedMessages
+                    hybridAiRouter.seedHistory(savedMessages)
+                }
+                val savedActivities = store.loadActivityHistory()
+                if (savedActivities.isNotEmpty()) {
+                    val currentIds = _activities.value.map { it.id }.toSet()
+                    val merged = (_activities.value + savedActivities.filterNot { it.id in currentIds }).take(80)
+                    _activities.value = merged
+                }
+            }
+        }
+
+        // Auto-restore session and record seamless Online <-> Offline transitions
         viewModelScope.launch {
             diagnostics.collect { diag ->
+                val prevPhase = lastPhaseObserved
+                if (prevPhase != null && prevPhase != diag.connectionPhase) {
+                    if (diag.connectionPhase == ConnectionPhase.CONNECTED) {
+                        logActivity(
+                            title = "Online Mode Connected",
+                            subtitle = "Gemini AI backend ready (chat history preserved)",
+                            source = RoutingTarget.ONLINE_AI_BACKEND,
+                        )
+                    } else if (diag.connectionPhase == ConnectionPhase.OFFLINE &&
+                        prevPhase == ConnectionPhase.CONNECTED
+                    ) {
+                        logActivity(
+                            title = "Switched to Offline Mode",
+                            subtitle = "Local commands, apps, alarms, timers & notes active",
+                            source = RoutingTarget.OFFLINE_ENGINE,
+                        )
+                    }
+                }
                 if (diag.connectionPhase == ConnectionPhase.CONNECTED &&
-                    lastPhaseObserved != ConnectionPhase.CONNECTED &&
+                    prevPhase != ConnectionPhase.CONNECTED &&
                     _authState.value is AuthState.Unauthenticated
                 ) {
                     restoreSession()
@@ -320,7 +361,7 @@ class GoluViewModel(
         confirmedSensitive: Boolean = false,
     ) {
         val text = rawText.trim()
-        if (text.isBlank()) return
+        if (text.isBlank() || _isThinking.value) return
         lastUserPrompt = text
 
         appendMessage(ChatMessage(id = UUID.randomUUID().toString(), isFromUser = true, text = text))
@@ -328,8 +369,23 @@ class GoluViewModel(
         voiceEngine.setProcessing()
 
         viewModelScope.launch {
-            val result = hybridAiRouter.processInput(text, settings.value, confirmedSensitive)
-            _isThinking.value = false
+            val result =
+                try {
+                    hybridAiRouter.processInput(text, settings.value, confirmedSensitive)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    voiceEngine.setIdle()
+                    throw ce
+                } catch (t: Throwable) {
+                    com.example.domain.ai.HybridAiResult(
+                        reply =
+                            "Boss, chat request fail ho gayi: ${t.localizedMessage ?: "Network error"}. Offline commands ready hain.",
+                        routingTarget = RoutingTarget.OFFLINE_ENGINE,
+                        intentType = com.example.domain.model.IntentType.GENERAL_CHAT,
+                        isError = true,
+                    )
+                } finally {
+                    _isThinking.value = false
+                }
 
             appendMessage(
                 ChatMessage(
@@ -381,15 +437,16 @@ class GoluViewModel(
     fun clearConversationContext() {
         viewModelScope.launch {
             hybridAiRouter.clearTemporaryContext()
-            _messages.value =
-                listOf(
-                    ChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        isFromUser = false,
-                        text = "Temporary conversation context cleared, Boss! Fresh shuruat karte hain.",
-                        routingTarget = RoutingTarget.OFFLINE_ENGINE,
-                    )
+            localAssistantStore?.clearChatHistory()
+            val resetMsg =
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    isFromUser = false,
+                    text = "Temporary conversation context cleared, Boss! Fresh shuruat karte hain.",
+                    routingTarget = RoutingTarget.OFFLINE_ENGINE,
                 )
+            _messages.value = listOf(resetMsg)
+            localAssistantStore?.saveChatHistory(_messages.value)
             logActivity("Context Cleared", "Temporary conversation turns reset", RoutingTarget.OFFLINE_ENGINE)
         }
     }
@@ -570,7 +627,11 @@ class GoluViewModel(
     }
 
     private fun appendMessage(msg: ChatMessage) {
-        _messages.value = _messages.value + msg
+        val updated = (_messages.value + msg).takeLast(100)
+        _messages.value = updated
+        viewModelScope.launch {
+            runCatching { localAssistantStore?.saveChatHistory(updated) }
+        }
     }
 
     private fun logActivity(title: String, subtitle: String, source: RoutingTarget) {
@@ -581,7 +642,11 @@ class GoluViewModel(
                 subtitle = subtitle,
                 source = source,
             )
-        _activities.value = (listOf(item) + _activities.value).take(50)
+        val updated = (listOf(item) + _activities.value).take(80)
+        _activities.value = updated
+        viewModelScope.launch {
+            runCatching { localAssistantStore?.saveActivityHistory(updated) }
+        }
     }
 
     override fun onCleared() {
@@ -607,6 +672,7 @@ class GoluViewModel(
                 wakeWordEngine = container.wakeWordEngine,
                 actionExecutor = container.actionExecutor,
                 hybridAiRouter = container.hybridAiRouter,
+                localAssistantStore = container.localAssistantStore,
             ) as T
         }
     }

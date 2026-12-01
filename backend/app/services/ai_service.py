@@ -1,12 +1,14 @@
 import uuid
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.repositories.daily_life_repository import DailyLifeRepository
 from app.repositories.memory_repository import MemoryRepository
 from app.schemas.ai import AiChatRequest, AiChatResponse
 from app.security.sanitizer import sanitize_text
 from app.services.context_manager import context_manager
 from app.services.conversation_service import conversation_service
+from app.services.golu_v2_ai import perform_legitimate_web_research, should_run_online_search
 from app.services.intent_classifier import intent_classifier
 from app.services.offline_command_service import offline_command_service
 
@@ -143,16 +145,35 @@ class AiService:
 
         # Provide only the authenticated user's own explicit memories as non-sensitive context
         mem_items = MemoryRepository(db).list_by_user(user_id)[:6]
-        user_prompt = clean_message
+        context_sections = []
         if mem_items:
             mem_ctx = "; ".join(f"[{m.category}] {m.content}" for m in mem_items)
-            user_prompt = f"User saved memories (private to this user): {mem_ctx}\n\nQuestion: {clean_message}"
+            context_sections.append(f"User saved memories (private to this user): {mem_ctx}")
 
+        # Optional live web search grounding when configured or requested
+        settings = get_settings()
+        if settings.online_ai_configured and should_run_online_search(clean_message):
+            search_provider, citations, search_err = await perform_legitimate_web_research(clean_message)
+            if citations:
+                digest = "\n".join(
+                    f"- {c['title']} ({c['url']}): {c['snippet']}" for c in citations[:4]
+                )
+                context_sections.append(f"Live web search results ({search_provider}):\n{digest}")
+            elif settings.search_configured and search_err:
+                context_sections.append(f"Note: Web search returned no citations ({search_err}).")
+
+        user_prompt = clean_message
+        if context_sections:
+            user_prompt = "\n\n".join(context_sections) + f"\n\nQuestion: {clean_message}"
+
+        client_history = [{"role": h.role, "content": h.content} for h in (req.history or [])]
         online_result = await conversation_service.handle_online_turn_with_usage(
             context_key=context_key,
             message=user_prompt,
             language=req.language,
             response_style=req.response_style,
+            clean_user_message=clean_message,
+            client_history=client_history,
         )
         conversation_service.persist_turn_if_permitted(
             db=db,

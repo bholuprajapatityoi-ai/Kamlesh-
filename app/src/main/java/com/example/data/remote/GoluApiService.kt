@@ -89,6 +89,12 @@ interface GoluApiService {
     @POST("api/v1/ai/context/clear")
     suspend fun clearAiContext(@Body request: ClearContextRequestDto): MessageResponseDto
 
+    @GET("api/v1/ai/conversations")
+    suspend fun listConversations(): List<ConversationSessionDto>
+
+    @GET("api/v1/ai/conversations/{session_id}")
+    suspend fun getConversation(@Path("session_id") sessionId: String): ConversationSessionDto
+
     // Devices & Notifications
     @GET("api/v1/devices")
     suspend fun listDevices(): List<DeviceDto>

@@ -28,7 +28,12 @@ class SystemStatusResponse(BaseModel):
     environment: str
     database_status: str
     redis_status: str = "unconfigured"
-    openai_configured: bool
+    openai_configured: bool = False
+    ai_configured: bool = False
+    gemini_configured: bool = False
+    ai_provider: str = "gemini"
+    ai_model: str = "gemini-2.5-flash"
+    search_configured: bool = False
     email_delivery_configured: bool
     missing_config: List[str] = []
 

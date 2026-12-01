@@ -17,6 +17,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
+import com.example.core.DeviceTelemetry
 import com.example.domain.model.GoluLanguage
 import com.example.domain.model.GoluSettings
 import com.example.domain.model.VoiceGender
@@ -313,6 +314,9 @@ class VoiceEngine(private val context: Context) {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentSettings.language.localeTag)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    if (!DeviceTelemetry.isNetworkAvailable(context)) {
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                    }
                 }
             recognizer.startListening(intent)
         }
@@ -483,7 +487,8 @@ class VoiceEngine(private val context: Context) {
             SpeechRecognizer.ERROR_CLIENT -> "Speech recognizer session cancelled."
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission denied."
             SpeechRecognizer.ERROR_NETWORK,
-            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition network unavailable."
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                "Offline voice recognition pack unavailable on this device. Connect to internet or type your command."
             SpeechRecognizer.ERROR_NO_MATCH -> "Kuch samajh nahi aaya, Boss. Phir se boliye."
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Microphone is busy. Please wait a second."
             SpeechRecognizer.ERROR_SERVER -> "Speech recognition service error."

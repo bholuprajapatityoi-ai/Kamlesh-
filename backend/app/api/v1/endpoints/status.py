@@ -25,6 +25,11 @@ def get_status(db: Session = Depends(get_db)):
         database_status="connected" if db_ok else "unreachable",
         redis_status=redis_status,
         openai_configured=settings.openai_configured,
+        ai_configured=settings.online_ai_configured,
+        gemini_configured=settings.gemini_configured,
+        ai_provider=settings.active_ai_provider,
+        ai_model=settings.active_ai_model,
+        search_configured=settings.search_configured,
         email_delivery_configured=settings.email_delivery_configured,
         missing_config=settings.missing_production_config(),
     )

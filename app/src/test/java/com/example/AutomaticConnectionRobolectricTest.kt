@@ -339,6 +339,13 @@ class AutomaticConnectionRobolectricTest {
         }
     }
 
+    @Test
+    fun `configured backend defaults to live render https endpoint instead of offline unconfigured`() {
+        val info = BackendConfig.evaluateConfigured()
+        assertEquals(BackendConfigStatus.READY_HTTPS, info.status)
+        assertEquals("https://kamlesh-golu-api.onrender.com/", info.baseUrl)
+    }
+
     private fun fakeApiService(
         dbOk: Boolean = true,
         throwNetworkError: Boolean = false,
@@ -399,8 +406,19 @@ class AutomaticConnectionRobolectricTest {
                         environment = "production",
                         databaseStatus = if (dbOk) "connected" else "unreachable",
                         redisStatus = "connected",
-                        openaiConfigured = true,
+                        openaiConfigured = false,
+                        aiConfigured = true,
+                        geminiConfigured = true,
+                        aiProvider = "gemini",
                         emailDeliveryConfigured = false,
+                    )
+                "getAiStatus" ->
+                    AiStatusResponseDto(
+                        onlineAiConfigured = true,
+                        provider = "gemini",
+                        model = "gemini-2.5-flash",
+                        offlineEngineReady = true,
+                        geminiConfigured = true,
                     )
                 else -> throw UnsupportedOperationException("Unstubbed method ${method.name}")
             }

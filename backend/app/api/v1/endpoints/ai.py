@@ -45,10 +45,12 @@ def ai_intent(payload: AiIntentRequest, auth=Depends(get_current_user_and_sessio
 def ai_status():
     settings = get_settings()
     return AiStatusResponse(
-        online_ai_configured=settings.openai_configured,
-        provider=settings.AI_PROVIDER,
-        model=settings.OPENAI_MODEL,
+        online_ai_configured=settings.online_ai_configured,
+        provider=settings.active_ai_provider,
+        model=settings.active_ai_model,
         offline_engine_ready=True,
+        search_configured=settings.search_configured,
+        gemini_configured=settings.gemini_configured,
     )
 
 
